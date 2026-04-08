@@ -1,0 +1,11 @@
+preset=triplet
+train_size=199
+eval_size=2643
+{
+  "chamfer": 0.04757020249962807,
+  "n_rmse": 0.013614642433822155,
+  "q_w2": 0.016195226460695267,
+  "curve_mse": 0.0970168262720108,
+  "epoch": 500,
+  "phase": "best_reloaded"
+}

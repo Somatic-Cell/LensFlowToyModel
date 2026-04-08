@@ -1,0 +1,6 @@
+numpy
+matplotlib
+torch
+optuna>=4.0,<5
+optuna-dashboard>=0.20
+plotly>=5

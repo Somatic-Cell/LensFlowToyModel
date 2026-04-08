@@ -1,0 +1,11 @@
+preset=patentEx3
+train_size=229
+eval_size=3063
+{
+  "chamfer": 0.0011384945828467607,
+  "n_rmse": 0.005590151529759169,
+  "q_w2": 0.0024029884953051805,
+  "curve_mse": 0.22287927567958832,
+  "epoch": 500,
+  "phase": "best_reloaded"
+}
