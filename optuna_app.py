@@ -16,6 +16,8 @@ from train_flow_toy_v2 import (
     FixedContextDataset,
     chamfer_distance,
     evaluate_model,
+    ordered_curve_mse,
+    ordered_tangent_mse,
     plot_dense_overlay,
     plot_history,
     quantile_resample_sorted,
@@ -59,6 +61,7 @@ class FlowToyObjective:
         warm_fraction_min: float,
         warm_fraction_max: float,
         selection_curve_weight: float,
+        selection_tan_weight: float,
         selection_n_weight: float,
         selection_q_weight: float,
         keep_trial_artifacts: bool,
@@ -79,6 +82,7 @@ class FlowToyObjective:
         self.warm_fraction_min = warm_fraction_min
         self.warm_fraction_max = warm_fraction_max
         self.selection_curve_weight = selection_curve_weight
+        self.selection_tan_weight = selection_tan_weight
         self.selection_n_weight = selection_n_weight
         self.selection_q_weight = selection_q_weight
         self.keep_trial_artifacts = keep_trial_artifacts
@@ -105,6 +109,8 @@ class FlowToyObjective:
             layers = trial.suggest_int("layers", 4, 8, step=2)
             lr = trial.suggest_float("lr", 2e-4, 2e-3, log=True)
             lambda_geom = trial.suggest_float("lambda_geom", 0.5, 3.0, log=True)
+            lambda_curve = trial.suggest_float("lambda_curve", 0.5, 20.0, log=True)
+            lambda_tan = trial.suggest_float("lambda_tan", 0.1, 10.0, log=True)
             lambda_q = trial.suggest_float("lambda_q", 2.0, 20.0, log=True)
             lambda_n = trial.suggest_float("lambda_n", 10.0, 80.0, log=True)
             lambda_range = trial.suggest_float("lambda_range", 10.0, 80.0, log=True)
@@ -115,6 +121,8 @@ class FlowToyObjective:
             layers = trial.suggest_int("layers", 4, 14, step=2)
             lr = trial.suggest_float("lr", 1e-4, 5e-3, log=True)
             lambda_geom = trial.suggest_float("lambda_geom", 0.25, 5.0, log=True)
+            lambda_curve = trial.suggest_float("lambda_curve", 0.5, 20.0, log=True)
+            lambda_tan = trial.suggest_float("lambda_tan", 0.1, 10.0, log=True)
             lambda_q = trial.suggest_float("lambda_q", 1.0, 50.0, log=True)
             lambda_n = trial.suggest_float("lambda_n", 5.0, 120.0, log=True)
             lambda_range = trial.suggest_float("lambda_range", 5.0, 120.0, log=True)
@@ -125,6 +133,8 @@ class FlowToyObjective:
             layers = trial.suggest_int("layers", 4, 12, step=2)
             lr = trial.suggest_float("lr", 1e-4, 3e-3, log=True)
             lambda_geom = trial.suggest_float("lambda_geom", 0.35, 4.0, log=True)
+            lambda_curve = trial.suggest_float("lambda_curve", 0.5, 20.0, log=True)
+            lambda_tan = trial.suggest_float("lambda_tan", 0.1, 10.0, log=True)
             lambda_q = trial.suggest_float("lambda_q", 1.0, 35.0, log=True)
             lambda_n = trial.suggest_float("lambda_n", 5.0, 100.0, log=True)
             lambda_range = trial.suggest_float("lambda_range", 5.0, 100.0, log=True)
@@ -138,6 +148,8 @@ class FlowToyObjective:
             "layers": layers,
             "lr": lr,
             "lambda_geom": lambda_geom,
+            "lambda_curve": lambda_curve,
+            "lambda_tan": lambda_tan,
             "lambda_q": lambda_q,
             "lambda_n": lambda_n,
             "lambda_range": lambda_range,
@@ -152,6 +164,7 @@ class FlowToyObjective:
             + self.selection_n_weight * metrics["n_rmse"]
             + self.selection_q_weight * metrics["q_w2"]
             + self.selection_curve_weight * metrics["curve_mse"]
+            + self.selection_tan_weight * metrics.get("tangent_mse", 0.0)
         )
 
     def __call__(self, trial: Any) -> float:
@@ -206,6 +219,8 @@ class FlowToyObjective:
             q_inv_norm = (q_inv - qmin) / (qmax - qmin + 1e-12)
 
             geom_loss = chamfer_distance(x_pred_n, x_real_n)
+            curve_loss = ordered_curve_mse(x_pred_n, x_real_n, k=768)
+            tan_loss = ordered_tangent_mse(x_pred_n, x_real_n, k=768)
             q_loss = ((quantile_resample_sorted(q_inv_norm, 256) - quantile_resample_sorted(q_thin_norm, 256)) ** 2).mean()
             n_loss = (n * n).mean() / (self.spread[1] * self.spread[1] + 1e-12)
             range_loss = ((torch.relu(qmin - q_inv)) ** 2 + (torch.relu(q_inv - qmax)) ** 2).mean()
@@ -215,6 +230,8 @@ class FlowToyObjective:
 
             loss = (
                 float(params["lambda_geom"]) * geom_loss
+                + float(params["lambda_curve"]) * curve_loss
+                + float(params["lambda_tan"]) * tan_loss
                 + float(params["lambda_q"]) * q_loss
                 + float(params["lambda_n"]) * n_loss
                 + float(params["lambda_range"]) * range_loss
@@ -409,6 +426,7 @@ def command_tune(args: argparse.Namespace) -> None:
         warm_fraction_min=args.warm_fraction_min,
         warm_fraction_max=args.warm_fraction_max,
         selection_curve_weight=args.selection_curve_weight,
+        selection_tan_weight=args.selection_tan_weight,
         selection_n_weight=args.selection_n_weight,
         selection_q_weight=args.selection_q_weight,
         keep_trial_artifacts=args.keep_trial_artifacts,
@@ -500,8 +518,19 @@ def command_export(args: argparse.Namespace) -> None:
     with open(summary_md, "w", encoding="utf-8") as f:
         f.write(f"# {study.study_name}\n\n")
         f.write(f"- trials: {len(study.trials)}\n")
-        f.write(f"- completed: {sum(1 for t in study.trials if getattr(t.state, "name", str(t.state)) == 'TrialState.COMPLETE')}\n")
-        f.write(f"- pruned: {sum(1 for t in study.trials if getattr(t.state, "name", str(t.state)) == 'TrialState.PRUNED')}\n")
+        # f.write(f"- completed: {sum(1 for t in study.trials if getattr(t.state, "name", str(t.state)) == 'TrialState.COMPLETE')}\n")
+        # f.write(f"- pruned: {sum(1 for t in study.trials if getattr(t.state, "name", str(t.state)) == 'TrialState.PRUNED')}\n")
+        completed_count = sum(
+            1 for t in study.trials
+            if getattr(t.state, 'name', str(t.state)) in ('COMPLETE', 'TrialState.COMPLETE')
+        )
+        f.write(f"- completed: {completed_count}\n")
+
+        pruned_count = sum(
+            1 for t in study.trials
+            if getattr(t.state, 'name', str(t.state)) in ('PRUNED', 'TrialState.PRUNED')
+        )
+        f.write(f"- pruned: {pruned_count}\n")
         f.write(f"- best trial: {best.number}\n")
         f.write(f"- best value: {float(best.value):.8f}\n\n")
         f.write("## Best params\n\n")
@@ -567,6 +596,7 @@ def build_parser() -> argparse.ArgumentParser:
     tune.add_argument("--pruner", choices=["median", "hyperband", "none"], default="median")
     tune.add_argument("--pruner-startup-trials", type=int, default=8)
     tune.add_argument("--selection-curve-weight", type=float, default=8.0)
+    tune.add_argument("--selection-tan-weight", type=float, default=4.0)
     tune.add_argument("--selection-n-weight", type=float, default=3.0)
     tune.add_argument("--selection-q-weight", type=float, default=1.0)
     tune.add_argument("--keep-trial-artifacts", action="store_true")

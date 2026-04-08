@@ -28,6 +28,7 @@ class EvalMetrics:
     n_rmse: float
     q_w2: float
     curve_mse: float
+    tangent_mse: float
     epoch: int
     phase: str
 
@@ -134,7 +135,18 @@ def polyline_resample(points: torch.Tensor, k: int = 512) -> torch.Tensor:
     w = ((t - s0) / (s1 - s0 + 1e-12)).unsqueeze(-1)
     return p0 + w * (p1 - p0)
 
+def _unit_tangent(points: torch.Tensor) -> torch.Tensor:
+    d = points[1:] - points[:-1]
+    return d / (torch.linalg.norm(d, dim=-1, keepdim=True) + 1e-12)
 
+def ordered_tangent_mse(pred: torch.Tensor, target: torch.Tensor, k: int = 512) -> torch.Tensor:
+    rp = polyline_resample(pred, k)
+    rt = polyline_resample(target, k)
+    tp = _unit_tangent(rp)
+    tt = _unit_tangent(rt)
+    fwd = ((tp - tt) ** 2).mean()
+    rev = ((tp - torch.flip(tt, dims=[0])) ** 2).mean()
+    return torch.minimum(fwd, rev)
 
 def ordered_curve_mse(pred: torch.Tensor, target: torch.Tensor, k: int = 512) -> torch.Tensor:
     rp = polyline_resample(pred, k)
@@ -179,6 +191,7 @@ def evaluate_model(
             n_rmse=float(torch.sqrt((n * n).mean()).detach().cpu()),
             q_w2=float(((quantile_resample_sorted(q_inv_norm, 256) - quantile_resample_sorted(q_thin_norm, 256)) ** 2).mean().detach().cpu()),
             curve_mse=float(ordered_curve_mse(x_pred / spread, x_real / spread, k=512).detach().cpu()),
+            tangent_mse=float(ordered_tangent_mse(x_pred / spread, x_real / spread, k=512).detach().cpu()),
             epoch=epoch,
             phase=phase,
         )
@@ -222,12 +235,15 @@ def plot_history(history: List[Dict[str, float]], output_path: Path) -> None:
     if not history:
         return
     epochs = [h["epoch"] for h in history]
-    fig, axes = plt.subplots(2, 2, figsize=(10, 7), constrained_layout=True)
-    keys = ["chamfer", "n_rmse", "q_w2", "curve_mse"]
+    # fig, axes = plt.subplots(2, 2, figsize=(10, 7), constrained_layout=True)
+    # keys = ["chamfer", "n_rmse", "q_w2", "curve_mse"]
+    fig, axes = plt.subplots(3, 2, figsize=(10, 10), constrained_layout=True)
+    keys = ["chamfer", "n_rmse", "q_w2", "curve_mse", "tangent_mse"]
     for ax, key in zip(axes.flat, keys):
         ax.plot(epochs, [h[key] for h in history], marker="o", linewidth=1.2)
         ax.set_title(key)
         ax.set_xlabel("epoch")
+    axes.flat[-1].axis("off")
     fig.savefig(output_path, dpi=220)
     plt.close(fig)
 
@@ -253,9 +269,12 @@ def main() -> None:
     parser.add_argument("--lambda-range", type=float, default=40.0)
     parser.add_argument("--lambda-id", type=float, default=1e-4)
     parser.add_argument("--lambda-warm", type=float, default=10.0)
+    parser.add_argument("--lambda-curve", type=float, default=8.0)
+    parser.add_argument("--lambda-tan", type=float, default=4.0)
     parser.add_argument("--selection-curve-weight", type=float, default=8.0)
     parser.add_argument("--selection-n-weight", type=float, default=3.0)
     parser.add_argument("--selection-q-weight", type=float, default=1.0)
+    parser.add_argument("--selection-tan-weight", type=float, default=4.0)
     parser.add_argument("--eval-every", type=int, default=25)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
@@ -311,6 +330,8 @@ def main() -> None:
         q_inv_norm = (q_inv - qmin) / (qmax - qmin + 1e-12)
 
         geom_loss = chamfer_distance(x_pred_n, x_real_n)
+        curve_loss = ordered_curve_mse(x_pred_n, x_real_n, k=768)
+        tan_loss = ordered_tangent_mse(x_pred_n, x_real_n, k=768)
         q_loss = ((quantile_resample_sorted(q_inv_norm, 256) - quantile_resample_sorted(q_thin_norm, 256)) ** 2).mean()
         n_loss = (n * n).mean() / (spread[1] * spread[1] + 1e-12)
         range_loss = ((torch.relu(qmin - q_inv)) ** 2 + (torch.relu(q_inv - qmax)) ** 2).mean()
@@ -320,6 +341,8 @@ def main() -> None:
 
         loss = (
             args.lambda_geom * geom_loss
+            + args.lambda_curve * curve_loss
+            + args.lambda_tan * tan_loss
             + args.lambda_q * q_loss
             + args.lambda_n * n_loss
             + args.lambda_range * range_loss
@@ -345,6 +368,7 @@ def main() -> None:
                 + args.selection_n_weight * metrics.n_rmse
                 + args.selection_q_weight * metrics.q_w2
                 + args.selection_curve_weight * metrics.curve_mse
+                + args.selection_tan_weight * metrics.tangent_mse
             )
             if score < best_score:
                 best_score = score
@@ -354,6 +378,8 @@ def main() -> None:
             print(
                 f"[{phase} {epoch + 1:4d}] chamfer={metrics.chamfer:.6f} "
                 f"n_rmse={metrics.n_rmse:.6f} q_w2={metrics.q_w2:.6f} curve_mse={metrics.curve_mse:.6f}"
+                f"n_rmse={metrics.n_rmse:.6f} q_w2={metrics.q_w2:.6f} "
+                f"curve_mse={metrics.curve_mse:.6f} tan_mse={metrics.tangent_mse:.6f}"
             )
 
     assert best_state is not None and best_metrics is not None and best_learned is not None
@@ -396,6 +422,7 @@ def main() -> None:
             f"best_n_rmse={best_metrics['n_rmse']:.8f}\n"
             f"best_q_w2={best_metrics['q_w2']:.8f}\n"
             f"best_curve_mse={best_metrics['curve_mse']:.8f}\n"
+            f"best_tangent_mse={best_metrics['tangent_mse']:.8f}\n"
         )
 
     print(f"Saved outputs to {output_dir}")

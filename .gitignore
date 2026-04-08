@@ -1,0 +1,3 @@
+outputs/*
+optuna_trials/*
+optuna_studies/*
